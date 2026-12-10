@@ -22,6 +22,7 @@ Rules, all of which the tests pin down:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -201,6 +202,61 @@ def _crossover(close: pd.Series, fast: int, slow: int) -> tuple[pd.Series, pd.Se
     return golden, death
 
 
+class _Orders:
+    def __init__(self, records: pd.DataFrame) -> None:
+        self.records_readable = records
+
+
+class _LightPortfolio:
+    """Long-only, all-in simulation with the same fill rules as vectorbt's from_signals."""
+
+    def __init__(self, equity: pd.Series, records: pd.DataFrame) -> None:
+        self._equity = equity
+        self.orders = _Orders(records)
+
+    def value(self) -> pd.Series:
+        return self._equity
+
+
+def _simulate_light(
+    close: pd.Series,
+    entries: pd.Series,
+    exits: pd.Series,
+    price: pd.Series,
+    fees: float,
+    slippage: float,
+    init_cash: float,
+) -> _LightPortfolio:
+    closes = close.to_numpy(dtype="float64")
+    prices = price.to_numpy(dtype="float64")
+    buy = entries.to_numpy(dtype=bool)
+    sell = exits.to_numpy(dtype=bool)
+    cash = float(init_cash)
+    shares = 0.0
+    equity = np.empty(len(closes), dtype="float64")
+    rows: list[tuple] = []
+    for i in range(len(closes)):
+        want_buy, want_sell = bool(buy[i]), bool(sell[i])
+        if want_buy and want_sell:
+            want_buy = want_sell = False
+        if want_buy and shares == 0.0:
+            fill = prices[i] * (1.0 + slippage)
+            size = cash / (fill * (1.0 + fees))
+            fee = size * fill * fees
+            cash -= size * fill + fee
+            shares = size
+            rows.append((close.index[i], "Buy", fill, size, fee))
+        elif want_sell and shares > 0.0:
+            fill = prices[i] * (1.0 - slippage)
+            fee = shares * fill * fees
+            cash += shares * fill - fee
+            rows.append((close.index[i], "Sell", fill, shares, fee))
+            shares = 0.0
+        equity[i] = cash + shares * closes[i]
+    records = pd.DataFrame(rows, columns=["Timestamp", "Side", "Price", "Size", "Fees"])
+    return _LightPortfolio(pd.Series(equity, index=close.index), records)
+
+
 def _simulate(
     close: pd.Series,
     entries: pd.Series,
@@ -210,6 +266,10 @@ def _simulate(
     slippage: float,
     init_cash: float,
 ):
+    # vectorbt pulls in numba/scipy/plotly (+220 MB), which a 512 MB host cannot spare.
+    # The light engine matches it fill for fill (see tests); set AMBER_ENGINE=vectorbt to use vectorbt.
+    if os.environ.get("AMBER_ENGINE", "light").lower() != "vectorbt":
+        return _simulate_light(close, entries, exits, price, fees, slippage, init_cash)
     import vectorbt as vbt
 
     return vbt.Portfolio.from_signals(
