@@ -1,0 +1,21 @@
+# Render Blueprint. Connect a Git host Render can read (GitHub or GitLab).
+# This Origin draft is private, so Render cannot clone it until the code is
+# mirrored there or the image is pushed to a registry.
+services:
+  - type: web
+    name: amber
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      # Required. The server refuses to start if this is empty.
+      - key: AMBER_PASSWORD
+        sync: false
+      - key: FRED_API_KEY
+        sync: false
+      - key: SEC_USER_AGENT
+        sync: false
