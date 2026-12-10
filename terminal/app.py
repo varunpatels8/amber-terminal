@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 
 from textual.app import App, ComposeResult
@@ -48,6 +49,9 @@ AMBER_THEME = Theme(
     boost="#1a1200",
     dark=True,
 )
+
+
+INITIAL_LOAD_DELAY = float(os.environ.get("AMBER_LOAD_DELAY", "1.5"))
 
 
 class _Ready(Message):
@@ -245,6 +249,10 @@ class TerminalApp(App):
         self._paint_status()
         self.set_interval(1, self._paint_status)
         self.set_interval(60, self._quiet_refresh)
+        # Let the first frame reach the browser before the heavy OpenBB import starts.
+        self.set_timer(INITIAL_LOAD_DELAY, self._initial_load)
+
+    def _initial_load(self) -> None:
         self.load_world()
         self.load_news(None)
 
@@ -538,7 +546,7 @@ class TerminalApp(App):
 
 
 def main() -> None:
-    from terminal.data.market import warm
-
-    warm()
+    # OpenBB is imported lazily by the first data worker, after the first frame
+    # is on screen. Importing it here would hold the screen blank for the whole
+    # import (tens of seconds on a 0.1 CPU Render free instance).
     TerminalApp().run()

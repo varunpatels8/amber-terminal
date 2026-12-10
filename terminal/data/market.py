@@ -15,7 +15,7 @@ import io
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any
 
 import pandas as pd
@@ -24,6 +24,7 @@ from terminal.constants import DEFAULT_SEC_USER_AGENT
 from terminal.data.cache import CACHE
 
 _API = RLock()
+_IMPORT = Lock()
 _OBB: Any = None
 _WARMED = False
 _CRYPTO_VENUE: str | None = None
@@ -354,16 +355,20 @@ def _client() -> Any:
     global _OBB
     if _OBB is not None:
         return _OBB
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
-        from openbb import obb
-        from openbb_sec.utils import definitions as sec_defs
+    # One thread imports OpenBB; concurrent workers wait instead of importing in parallel.
+    with _IMPORT:
+        if _OBB is not None:
+            return _OBB
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+            from openbb import obb
+            from openbb_sec.utils import definitions as sec_defs
 
-        agent = os.environ.get("SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT).strip()
-        sec_defs.HEADERS["User-Agent"] = agent
-        sec_defs.SEC_HEADERS["User-Agent"] = agent
-        _apply_fred(obb)
-        _OBB = obb
+            agent = os.environ.get("SEC_USER_AGENT", DEFAULT_SEC_USER_AGENT).strip()
+            sec_defs.HEADERS["User-Agent"] = agent
+            sec_defs.SEC_HEADERS["User-Agent"] = agent
+            _apply_fred(obb)
+            _OBB = obb
     return _OBB
 
 
