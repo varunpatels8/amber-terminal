@@ -4,6 +4,8 @@ Safari on iPhone prompts for a username and password when it sees
 ``WWW-Authenticate: Basic``. The username is ignored. The password is
 ``AMBER_PASSWORD``. The same check runs for the HTML page and for the
 websocket upgrade, so an unauthenticated browser cannot open a session.
+Because Safari omits Basic credentials on the websocket upgrade, a signed
+session cookie set after a good Basic login is also accepted on every path.
 """
 
 from __future__ import annotations
@@ -12,11 +14,14 @@ import base64
 import binascii
 import hmac
 import os
+import time
 
 from aiohttp import web
 
 REALM = "AMBER"
 HEALTH_PATH = "/healthz"
+COOKIE_NAME = "amber_session"
+SESSION_SECONDS = 30 * 24 * 3600
 
 
 class PublicAuthRequired(RuntimeError):
@@ -73,20 +78,68 @@ def _constant_equal(supplied: str, expected: str) -> bool:
     return hmac.compare_digest(supplied_b, expected_b)
 
 
+def make_session_token(password: str, now: float | None = None) -> str:
+    """``<expiry>.<hmac>``: an HMAC-SHA256 of the expiry, keyed with the password."""
+    expires = int((time.time() if now is None else now) + SESSION_SECONDS)
+    return f"{expires}.{_sign(password, expires)}"
+
+
+def _sign(password: str, expires: int) -> str:
+    return hmac.new(
+        password.encode("utf-8"), f"amber-session-v1:{expires}".encode(), "sha256"
+    ).hexdigest()
+
+
+def valid_session_token(token: str | None, password: str, now: float | None = None) -> bool:
+    if not token:
+        return False
+    expiry, _, signature = token.partition(".")
+    try:
+        expires = int(expiry)
+    except ValueError:
+        return False
+    if expires < (time.time() if now is None else now):
+        return False
+    return hmac.compare_digest(
+        signature.encode("utf-8"), _sign(password, expires).encode("utf-8")
+    )
+
+
+def _is_https(request: web.Request) -> bool:
+    return request.secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+
 def basic_auth_middleware(password: str):
-    """aiohttp middleware. ``/healthz`` stays open so a platform probe can succeed."""
+    """aiohttp middleware. ``/healthz`` stays open so a platform probe can succeed.
+
+    Safari does not send Basic credentials on the websocket upgrade, so a
+    successful Basic login on a normal page also sets a signed session cookie.
+    The cookie or Basic auth is accepted on every path, including ``/ws``.
+    """
 
     @web.middleware
     async def middleware(request: web.Request, handler):
         if request.path == HEALTH_PATH:
             return await handler(request)
-        header = request.headers.get("Authorization")
-        if not authorized(header, password):
-            return web.Response(
-                status=401,
-                text="Authentication required\n",
-                headers={"WWW-Authenticate": f'Basic realm="{REALM}", charset="UTF-8"'},
-            )
-        return await handler(request)
+        if valid_session_token(request.cookies.get(COOKIE_NAME), password):
+            return await handler(request)
+        if authorized(request.headers.get("Authorization"), password):
+            response = await handler(request)
+            if not isinstance(response, web.WebSocketResponse) and not response.prepared:
+                response.set_cookie(
+                    COOKIE_NAME,
+                    make_session_token(password),
+                    max_age=SESSION_SECONDS,
+                    httponly=True,
+                    secure=_is_https(request),
+                    samesite="Lax",
+                    path="/",
+                )
+            return response
+        return web.Response(
+            status=401,
+            text="Authentication required\n",
+            headers={"WWW-Authenticate": f'Basic realm="{REALM}", charset="UTF-8"'},
+        )
 
     return middleware

@@ -11,6 +11,7 @@ from terminal.auth import (
     PublicAuthRequired,
     authorized,
     basic_auth_middleware,
+    make_session_token,
     gate_password,
     host_is_public,
 )
@@ -96,20 +97,39 @@ async def _exercise_middleware() -> None:
         bad = await client.get("/", headers={"Authorization": _basic("amber", "nope")})
         assert bad.status == 401
 
+        with pytest.raises(aiohttp.WSServerHandshakeError) as early:
+            await client.ws_connect("/ws")
+        assert early.value.status == 401
+
         good = await client.get("/", headers={"Authorization": _basic("safari", "s3cret")})
         assert good.status == 200
         assert await good.text() == "terminal\n"
+        assert "amber_session" in good.cookies
 
         probe = await client.get("/healthz")
         assert probe.status == 200
 
-        with pytest.raises(aiohttp.WSServerHandshakeError) as failure:
-            await client.ws_connect("/ws")
-        assert failure.value.status == 401
+        # The client's cookie jar now holds the session cookie: no Basic header needed,
+        # which is exactly what Safari does on the websocket upgrade.
+        socket = await client.ws_connect("/ws")
+        await socket.close()
 
+    async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as bare:
         with pytest.raises(aiohttp.WSServerHandshakeError) as wrong:
-            await client.ws_connect("/ws", headers={"Authorization": _basic("amber", "nope")})
+            await bare.ws_connect("/ws", headers={"Authorization": _basic("amber", "nope")})
         assert wrong.value.status == 401
+        with pytest.raises(aiohttp.WSServerHandshakeError) as forged:
+            await bare.ws_connect("/ws", headers={"Cookie": "amber_session=9999999999.deadbeef"})
+        assert forged.value.status == 401
+        expired = make_session_token("s3cret", now=0)
+        with pytest.raises(aiohttp.WSServerHandshakeError):
+            await bare.ws_connect("/ws", headers={"Cookie": f"amber_session={expired}"})
+        other = make_session_token("different")
+        with pytest.raises(aiohttp.WSServerHandshakeError):
+            await bare.ws_connect("/ws", headers={"Cookie": f"amber_session={other}"})
 
-        socket = await client.ws_connect("/ws", headers={"Authorization": _basic("amber", "s3cret")})
+        socket = await bare.ws_connect("/ws", headers={"Authorization": _basic("amber", "s3cret")})
+        await socket.close()
+        cookie = make_session_token("s3cret")
+        socket = await bare.ws_connect("/ws", headers={"Cookie": f"amber_session={cookie}"})
         await socket.close()
